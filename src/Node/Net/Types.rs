@@ -1108,6 +1108,6 @@ pub fn Node_Net_Types_toEventEmitterImpl(socket: Rc<Socket>) -> Rc<EventEmitter>
     socket
 }
 
-pub fn Node_Net_Types_toDuplexImpl(socket: Rc<Socket>) -> crate::UnknownType {
-    crate::Value::Class(Rc::new(socket))
+pub fn Node_Net_Types_toDuplexImpl(socket: Rc<Socket>) -> Rc<EventEmitter> {
+    socket
 }
