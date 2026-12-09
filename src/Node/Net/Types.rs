@@ -1023,6 +1023,7 @@ pub fn ip_from_value(value: &crate::UnknownType) -> Option<IpAddr> {
     }
     match value.resolve() {
         crate::Value::String(text) => text.parse().ok(),
+        crate::Value::SharedString(text) => text.as_str().parse().ok(),
         _ => None,
     }
 }
