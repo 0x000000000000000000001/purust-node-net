@@ -664,40 +664,69 @@ pub fn socket_connect(socket: Rc<Socket>, options: ConnectOptions) {
     });
 }
 
-fn sockaddr_bytes(address: &SocketAddr) -> (*const libc::sockaddr, libc::socklen_t) {
-    match address {
-        SocketAddr::V4(address) => {
-            let raw = libc::sockaddr_in {
-                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-                sin_family: libc::AF_INET as libc::sa_family_t,
-                sin_port: address.port().to_be(),
-                sin_addr: libc::in_addr {
+enum SockAddrStorage {
+    V4(libc::sockaddr_in),
+    V6(libc::sockaddr_in6),
+}
+
+impl SockAddrStorage {
+    fn from_socket_addr(address: &SocketAddr) -> Self {
+        match address {
+            SocketAddr::V4(address) => {
+                let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly",
+                ))]
+                {
+                    raw.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                }
+                raw.sin_family = libc::AF_INET as libc::sa_family_t;
+                raw.sin_port = address.port().to_be();
+                raw.sin_addr = libc::in_addr {
                     s_addr: u32::from(*address.ip()).to_be(),
-                },
-                sin_zero: [0; 8],
-            };
-            let boxed = Box::leak(Box::new(raw));
-            (
-                boxed as *const libc::sockaddr_in as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        }
-        SocketAddr::V6(address) => {
-            let raw = libc::sockaddr_in6 {
-                sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
-                sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                sin6_port: address.port().to_be(),
-                sin6_flowinfo: address.flowinfo(),
-                sin6_addr: libc::in6_addr {
+                };
+                Self::V4(raw)
+            }
+            SocketAddr::V6(address) => {
+                let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly",
+                ))]
+                {
+                    raw.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                }
+                raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                raw.sin6_port = address.port().to_be();
+                raw.sin6_flowinfo = address.flowinfo();
+                raw.sin6_addr = libc::in6_addr {
                     s6_addr: address.ip().octets(),
-                },
-                sin6_scope_id: address.scope_id(),
-            };
-            let boxed = Box::leak(Box::new(raw));
-            (
-                boxed as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                };
+                raw.sin6_scope_id = address.scope_id();
+                Self::V6(raw)
+            }
+        }
+    }
+
+    fn as_ptr_and_len(&self) -> (*const libc::sockaddr, libc::socklen_t) {
+        match self {
+            Self::V4(raw) => (
+                raw as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ),
+            Self::V6(raw) => (
+                raw as *const libc::sockaddr_in6 as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
+            ),
         }
     }
 }
@@ -715,11 +744,13 @@ fn connect_with_local(address: SocketAddr, local: SocketAddr) -> std::io::Result
         return Err(std::io::Error::last_os_error());
     }
     let stream = unsafe { TcpStream::from_raw_fd(fd) };
-    let (local_ptr, local_length) = sockaddr_bytes(&local);
+    let local_raw = SockAddrStorage::from_socket_addr(&local);
+    let (local_ptr, local_length) = local_raw.as_ptr_and_len();
     if unsafe { libc::bind(fd, local_ptr, local_length) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let (remote_ptr, remote_length) = sockaddr_bytes(&address);
+    let remote_raw = SockAddrStorage::from_socket_addr(&address);
+    let (remote_ptr, remote_length) = remote_raw.as_ptr_and_len();
     if unsafe { libc::connect(fd, remote_ptr, remote_length) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
