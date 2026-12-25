@@ -44,7 +44,7 @@ ensure_spago_deps() {
 }
 
 ensure_spago_deps
-rm -rf output
+rm -rf output /tmp/purust-node-net-ipc-test.sock
 
 echo "=== Building Rust workspace with purust ==="
 "$PURUST_BIN" --spago-test --main Test.Main --dev --out output/purust_output
@@ -82,4 +82,11 @@ check_marker "Received some data"
 check_marker "Socket ended, closing server"
 check_marker "Socket closed without an error"
 check_marker "Server closed"
-echo "Summary: the original NodeNet test group passed."
+check_marker "IPC server listening"
+check_marker "/tmp/purust-node-net-ipc-test.sock"
+check_marker "IPC client ready"
+check_marker "IPC server received"
+check_marker "echo:hello-unix-domain"
+check_marker "IPC client ended"
+check_marker "IPC server closed"
+echo "Summary: the NodeNet TCP and Unix IPC test groups passed."

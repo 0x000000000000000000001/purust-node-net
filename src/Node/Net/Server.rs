@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use Purs_Node_Net_Types::{
     address_record, class_nullable, option_bool, option_int, option_string, server_close,
-    server_listen, server_new_value, server_state, Server,
+    server_listen, server_listen_ipc, server_new_value, server_state, Server,
 };
 
 fn error(message: String) -> crate::UnknownType {
@@ -49,7 +49,15 @@ pub fn Node_Net_Server_addressTcpImpl() -> crate::UnknownType {
 }
 
 pub fn Node_Net_Server_addressIpcImpl() -> crate::UnknownType {
-    crate::Value::Func1(purust_core::Func1::Static(|_| class_nullable(None)))
+    crate::Value::Func1(purust_core::Func1::Shared(Rc::new(|value| {
+        let server = unbox_server(&value);
+        let path = {
+            let state = server_state(&server);
+            let state = state.lock().unwrap();
+            state.ipc_path.clone()
+        };
+        class_nullable(path.map(crate::Value::String))
+    })))
 }
 
 pub fn Node_Net_Server_closeImpl() -> crate::UnknownType {
@@ -77,11 +85,15 @@ pub fn Node_Net_Server_getConnectionsImpl() -> crate::UnknownType {
 pub fn Node_Net_Server_listenImpl() -> crate::UnknownType {
     crate::Value::Func2(purust_core::Func2::Shared(Rc::new(|value, options| {
         let server = unbox_server(&value);
-        let port = option_int(&options, "port").unwrap_or(0) as u16;
-        let host = option_string(&options, "host").unwrap_or_default();
         let backlog = option_int(&options, "backlog").unwrap_or(511) as i32;
-        let ipv6_only = option_bool(&options, "ipv6Only").unwrap_or(false);
-        server_listen(&server, host, port, backlog, ipv6_only);
+        if let Some(path) = option_string(&options, "path").filter(|p| !p.is_empty()) {
+            server_listen_ipc(&server, path, backlog);
+        } else {
+            let port = option_int(&options, "port").unwrap_or(0) as u16;
+            let host = option_string(&options, "host").unwrap_or_default();
+            let ipv6_only = option_bool(&options, "ipv6Only").unwrap_or(false);
+            server_listen(&server, host, port, backlog, ipv6_only);
+        }
         crate::Value::Unit
     })))
 }

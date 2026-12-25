@@ -14,6 +14,11 @@ import Node.Stream as Stream
 
 main :: Effect Unit
 main = do
+  testTcp
+  testIpc
+
+testTcp :: Effect Unit
+testTcp = do
   server <- Server.createTcpServer
   server # on_ Server.connectionH \socket -> do
     let sDuplex = Socket.toDuplex socket
@@ -72,3 +77,39 @@ main = do
           infoShow { _message: "Socket timed out" }
           void $ Stream.writeString sDuplex UTF8 "Closing connection"
           Stream.end sDuplex
+
+testIpc :: Effect Unit
+testIpc = do
+  let sockPath = "/tmp/purust-node-net-ipc-test.sock"
+  server <- Server.createIpcServer
+  server # on_ Server.connectionH \socket -> do
+    let sDuplex = Socket.toDuplex socket
+    sDuplex # on_ Stream.dataH \buf -> do
+      msg <- toString UTF8 buf
+      infoShow { _message: "IPC server received", msg }
+      void $ Stream.writeString sDuplex UTF8 ("echo:" <> msg)
+      Stream.end sDuplex
+  server # on_ Server.closeH do
+    infoShow { _message: "IPC server closed" }
+  server # on_ Server.errorH \err -> do
+    errorShow { _message: "IPC server error", err }
+  server # on_ Server.listeningH do
+    addr <- Server.addressIpc server
+    infoShow { _message: "IPC server listening", addr }
+    case addr of
+      Nothing -> Server.close server
+      Just p -> do
+        client <- Socket.createConnectionIpc { path: p }
+        let cDuplex = Socket.toDuplex client
+        client # on_ Socket.readyH do
+          infoShow { _message: "IPC client ready" }
+          void $ Stream.writeString cDuplex UTF8 "hello-unix-domain"
+        cDuplex # on_ Stream.dataH \buf -> do
+          reply <- toString UTF8 buf
+          infoShow { _message: "IPC client received", reply }
+        cDuplex # on_ Stream.endH do
+          infoShow { _message: "IPC client ended" }
+          Server.close server
+        cDuplex # on_ Stream.errorH \err ->
+          errorShow { _message: "IPC client error", err }
+  Server.listenIpc server { path: sockPath }

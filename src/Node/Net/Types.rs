@@ -6,15 +6,117 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use native_tls::{TlsAcceptor, TlsConnector, TlsStream};
+pub type TlsAcceptor = Arc<rustls::ServerConfig>;
+
+pub enum TlsStream {
+    Client(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+    Server(rustls::StreamOwned<rustls::ServerConnection, TcpStream>),
+}
+
+impl TlsStream {
+    pub fn get_ref(&self) -> &TcpStream {
+        match self {
+            TlsStream::Client(s) => s.get_ref(),
+            TlsStream::Server(s) => s.get_ref(),
+        }
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let res = match self {
+            TlsStream::Client(s) => s.read(buf),
+            TlsStream::Server(s) => s.read(buf),
+        };
+        match res {
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+            other => other,
+        }
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            TlsStream::Client(s) => s.write(buf),
+            TlsStream::Server(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            TlsStream::Client(s) => s.flush(),
+            TlsStream::Server(s) => s.flush(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn build_tls_client_config(accept_invalid_certs: bool) -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let config = if accept_invalid_certs {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
+            .with_no_client_auth()
+    } else {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
+    Ok(Arc::new(config))
+}
 
 /// The TLS session of a connection, shared by the read loop and the writers.
 /// Reads use a short timeout so a response can take the lock between attempts.
-pub type TlsWriter = Arc<Mutex<TlsStream<TcpStream>>>;
+pub type TlsWriter = Arc<Mutex<TlsStream>>;
 
 /// Client-side TLS: `rejectUnauthorized: false` maps to accepting invalid
 /// certificates and hostnames.
@@ -446,8 +548,7 @@ fn start_read_loop<R: Read + Send + Sync + 'static>(socket: Rc<Socket>, mut read
     });
 }
 
-fn socket_attached_fd(socket: &Rc<Socket>, stream: &TcpStream) {
-    let raw = stream.as_raw_fd();
+fn socket_attached_raw_fd(socket: &Rc<Socket>, raw: i32) {
     let duplicated = unsafe { libc::dup(raw) };
     if duplicated >= 0 {
         {
@@ -456,6 +557,10 @@ fn socket_attached_fd(socket: &Rc<Socket>, stream: &TcpStream) {
         }
         Purs_Node_Stream::purust_stream_set_write_fd(socket, duplicated);
     }
+}
+
+fn socket_attached_fd(socket: &Rc<Socket>, stream: &TcpStream) {
+    socket_attached_raw_fd(socket, stream.as_raw_fd());
 }
 
 fn write_all_fd(fd: i32, bytes: &[u8]) {
@@ -491,7 +596,7 @@ pub fn socket_write(socket: &Rc<Socket>, bytes: &[u8]) -> bool {
     };
     if let Some(writer) = writer {
         let mut writer = writer.lock().unwrap();
-        return writer.write_all(bytes).is_ok();
+        return writer.write_all(bytes).is_ok() && writer.flush().is_ok();
     }
     match fd {
         Some(fd) => {
@@ -503,9 +608,53 @@ pub fn socket_write(socket: &Rc<Socket>, bytes: &[u8]) -> bool {
 }
 
 /// `https.createServer` sets the acceptor before listening.
-pub fn server_set_tls_acceptor(server: &Rc<Server>, acceptor: Rc<TlsAcceptor>) {
+pub fn server_set_tls_acceptor(server: &Rc<Server>, acceptor: TlsAcceptor) {
     let state = server_state(server);
     state.lock().unwrap().tls_acceptor = Some(acceptor);
+}
+
+pub fn socket_connect_ipc(socket: Rc<Socket>, path: String) {
+    #[cfg(unix)]
+    {
+        let queue = socket_state(&socket).lock().unwrap().queue.clone();
+        {
+            let state = socket_state(&socket);
+            let mut state = state.lock().unwrap();
+            state.connecting = true;
+            state.pending = true;
+            state.ready_state = "opening".to_owned();
+        }
+        let socket_for_thread = socket.clone();
+        std::thread::spawn(move || match UnixStream::connect(&path) {
+            Ok(stream) => {
+                let _ = stream.set_nonblocking(false);
+                socket_attached_raw_fd(&socket_for_thread, stream.as_raw_fd());
+                {
+                    let state = socket_state(&socket_for_thread);
+                    let mut state = state.lock().unwrap();
+                    state.connecting = false;
+                    state.pending = false;
+                    state.ready_state = "open".to_owned();
+                }
+                let target = socket_for_thread.clone();
+                deliver(&queue, move || {
+                    purust_emitter_emit(&target, "connect", Vec::new());
+                    purust_emitter_emit(&target, "ready", Vec::new());
+                });
+                start_read_loop(socket_for_thread.clone(), stream);
+            }
+            Err(error) => {
+                socket_destroy(
+                    &socket_for_thread,
+                    Some(format!("connect {path}: {error}")),
+                );
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        socket_destroy(&socket, Some(format!("IPC sockets are not supported: {path}")));
+    }
 }
 
 pub fn socket_connect(socket: Rc<Socket>, options: ConnectOptions) {
@@ -589,16 +738,12 @@ pub fn socket_connect(socket: Rc<Socket>, options: ConnectOptions) {
                         // reports `connect`, so the request is written over TLS.
                         let reader: Box<dyn Read + Send + Sync> = match options.tls.as_ref() {
                             Some(tls) => {
-                                let connector = match TlsConnector::builder()
-                                    .danger_accept_invalid_certs(tls.accept_invalid_certs)
-                                    .danger_accept_invalid_hostnames(tls.accept_invalid_certs)
-                                    .build()
-                                {
-                                    Ok(connector) => connector,
+                                let config = match build_tls_client_config(tls.accept_invalid_certs) {
+                                    Ok(config) => config,
                                     Err(error) => {
                                         socket_destroy(
                                             &socket_for_thread,
-                                            Some(format!("tls connector: {error}")),
+                                            Some(format!("tls config: {error}")),
                                         );
                                         return;
                                     }
@@ -607,22 +752,29 @@ pub fn socket_connect(socket: Rc<Socket>, options: ConnectOptions) {
                                     .server_name
                                     .clone()
                                     .unwrap_or_else(|| options.host.clone());
-                                match connector.connect(&domain, stream) {
-                                    Ok(tls_stream) => {
-                                        let raw = tls_stream.get_ref();
-                                        let _ = raw.set_read_timeout(Some(
-                                            std::time::Duration::from_millis(50),
-                                        ));
-                                        let duplicated = unsafe { libc::dup(raw.as_raw_fd()) };
-                                        if duplicated >= 0 {
-                                            let state = socket_state(&socket_for_thread);
-                                            state.lock().unwrap().fd = Some(duplicated);
-                                        }
-                                        let writer: TlsWriter = Arc::new(Mutex::new(tls_stream));
-                                        socket_set_tls_writer(&socket_for_thread, writer.clone());
-                                        Box::new(TlsReader(writer))
-                                    }
+                                let server_name = match rustls_pki_types::ServerName::try_from(domain) {
+                                    Ok(name) => name,
                                     Err(error) => {
+                                        socket_destroy(
+                                            &socket_for_thread,
+                                            Some(format!("tls server name: {error}")),
+                                        );
+                                        return;
+                                    }
+                                };
+                                let conn = match rustls::ClientConnection::new(config, server_name) {
+                                    Ok(conn) => conn,
+                                    Err(error) => {
+                                        socket_destroy(
+                                            &socket_for_thread,
+                                            Some(format!("tls connection: {error}")),
+                                        );
+                                        return;
+                                    }
+                                };
+                                let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                                while tls_stream.conn.is_handshaking() {
+                                    if let Err(error) = tls_stream.conn.complete_io(&mut tls_stream.sock) {
                                         socket_destroy(
                                             &socket_for_thread,
                                             Some(format!("TLS handshake failed: {error}")),
@@ -630,6 +782,18 @@ pub fn socket_connect(socket: Rc<Socket>, options: ConnectOptions) {
                                         return;
                                     }
                                 }
+                                let raw = tls_stream.get_ref();
+                                let _ = raw.set_read_timeout(Some(
+                                    std::time::Duration::from_millis(50),
+                                ));
+                                let duplicated = unsafe { libc::dup(raw.as_raw_fd()) };
+                                if duplicated >= 0 {
+                                    let state = socket_state(&socket_for_thread);
+                                    state.lock().unwrap().fd = Some(duplicated);
+                                }
+                                let writer: TlsWriter = Arc::new(Mutex::new(TlsStream::Client(tls_stream)));
+                                socket_set_tls_writer(&socket_for_thread, writer.clone());
+                                Box::new(TlsReader(writer))
                             }
                             None => {
                                 socket_attached_fd(&socket_for_thread, &stream);
@@ -778,6 +942,9 @@ pub struct ServerState {
     pub queue: Option<crate::UnknownType>,
     pub error_factory: ErrorFactory,
     pub listener: Option<TcpListener>,
+    #[cfg(unix)]
+    pub unix_listener: Option<UnixListener>,
+    pub ipc_path: Option<String>,
     pub listening: bool,
     pub closed: bool,
     pub close_emitted: bool,
@@ -788,7 +955,7 @@ pub struct ServerState {
     pub allow_half_open: bool,
     /// Set by `https.createServer`: accepted connections are TLS handshaken
     /// before they become sockets.
-    pub tls_acceptor: Option<Rc<TlsAcceptor>>,
+    pub tls_acceptor: Option<TlsAcceptor>,
     /// Higher layers (HTTP) attach their per-server state here.
     pub extension: Option<crate::UnknownType>,
 }
@@ -801,6 +968,9 @@ pub fn server_new_value(queue: Option<crate::UnknownType>, error_factory: ErrorF
         queue: queue.clone(),
         error_factory,
         listener: None,
+        #[cfg(unix)]
+        unix_listener: None,
+        ipc_path: None,
         listening: false,
         closed: false,
         close_emitted: false,
@@ -855,7 +1025,7 @@ fn accepted_socket(
 fn accepted_socket_tls(
     queue: Option<crate::UnknownType>,
     error_factory: ErrorFactory,
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream,
     allow_half_open: bool,
 ) -> Rc<Socket> {
     let raw = tls.get_ref();
@@ -880,6 +1050,121 @@ fn accepted_socket_tls(
     socket_set_tls_writer(&socket, writer.clone());
     start_read_loop(socket.clone(), TlsReader(writer));
     socket
+}
+
+#[cfg(unix)]
+fn accepted_unix_socket(
+    queue: Option<crate::UnknownType>,
+    error_factory: ErrorFactory,
+    stream: UnixStream,
+    allow_half_open: bool,
+) -> Rc<Socket> {
+    let _ = stream.set_nonblocking(false);
+    let socket = socket_new_value(queue, error_factory, allow_half_open);
+    {
+        let state = socket_state(&socket);
+        let mut state = state.lock().unwrap();
+        state.connecting = false;
+        state.pending = false;
+        state.ready_state = "open".to_owned();
+    }
+    socket_attached_raw_fd(&socket, stream.as_raw_fd());
+    start_read_loop(socket.clone(), stream);
+    socket
+}
+
+pub fn server_listen_ipc(server: &Rc<Server>, path: String, backlog: i32) {
+    let _ = backlog;
+    #[cfg(unix)]
+    {
+        let (queue, error_factory, allow_half_open) = {
+            let state = server_state(server);
+            let state = state.lock().unwrap();
+            (state.queue.clone(), state.error_factory, state.allow_half_open)
+        };
+        match UnixListener::bind(&path) {
+            Ok(listener) => {
+                {
+                    let state = server_state(server);
+                    let mut state = state.lock().unwrap();
+                    state.unix_listener = Some(listener.try_clone().expect("clone unix listener"));
+                    state.ipc_path = Some(path.clone());
+                    state.listening = true;
+                }
+                let server_for_emit = server.clone();
+                deliver(&queue, move || {
+                    purust_emitter_emit(&server_for_emit, "listening", Vec::new());
+                });
+                let server_for_accept = server.clone();
+                std::thread::spawn(move || {
+                    let _ = listener.set_nonblocking(true);
+                    loop {
+                        let closed = {
+                            let state = server_state(&server_for_accept);
+                            let state = state.lock().unwrap();
+                            !state.listening || state.closed
+                        };
+                        if closed {
+                            break;
+                        }
+                        match listener.accept() {
+                            Ok((stream, _peer)) => {
+                                let socket = accepted_unix_socket(
+                                    queue.clone(),
+                                    error_factory,
+                                    stream,
+                                    allow_half_open,
+                                );
+                                {
+                                    let state = server_state(&server_for_accept);
+                                    state.lock().unwrap().connections += 1;
+                                }
+                                let server_for_connection = server_for_accept.clone();
+                                deliver(&queue, move || {
+                                    purust_emitter_emit(
+                                        &server_for_connection,
+                                        "connection",
+                                        vec![crate::Value::Class(Rc::new(socket))],
+                                    );
+                                });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Err(error) => {
+                let server_for_error = server.clone();
+                let message = format!("listen {path}: {error}");
+                deliver(&queue, move || {
+                    purust_emitter_emit(
+                        &server_for_error,
+                        "error",
+                        vec![error_factory(message)],
+                    );
+                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let (queue, error_factory) = {
+            let state = server_state(server);
+            let state = state.lock().unwrap();
+            (state.queue.clone(), state.error_factory)
+        };
+        let server_for_error = server.clone();
+        deliver(&queue, move || {
+            purust_emitter_emit(
+                &server_for_error,
+                "error",
+                vec![error_factory(format!("IPC sockets are not supported: {path}"))],
+            );
+        });
+    }
 }
 
 pub fn server_listen(server: &Rc<Server>, host: String, port: u16, backlog: i32, ipv6_only: bool) {
@@ -944,17 +1229,28 @@ pub fn server_listen(server: &Rc<Server>, host: String, port: u16, backlog: i32,
                                 state.tls_acceptor.clone()
                             };
                             let socket = match acceptor {
-                                Some(acceptor) => match acceptor.accept(stream) {
-                                    Ok(tls) => accepted_socket_tls(
+                                Some(acceptor) => {
+                                    let Ok(conn) = rustls::ServerConnection::new(acceptor) else {
+                                        continue;
+                                    };
+                                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                                    let mut ok = true;
+                                    while tls.conn.is_handshaking() {
+                                        if tls.conn.complete_io(&mut tls.sock).is_err() {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
+                                        continue;
+                                    }
+                                    accepted_socket_tls(
                                         queue.clone(),
                                         error_factory,
-                                        tls,
+                                        TlsStream::Server(tls),
                                         allow_half_open,
-                                    ),
-                                    // A failed handshake drops the connection,
-                                    // like `tlsClientError` without a listener.
-                                    Err(_) => continue,
-                                },
+                                    )
+                                }
                                 None => accepted_socket(
                                     queue.clone(),
                                     error_factory,
@@ -998,21 +1294,28 @@ pub fn server_listen(server: &Rc<Server>, host: String, port: u16, backlog: i32,
 }
 
 pub fn server_close(server: &Rc<Server>) {
-    let (queue, already_closed) = {
+    let (queue, already_closed, ipc_path) = {
         let state = server_state(server);
         let mut state = state.lock().unwrap();
         if state.close_emitted {
-            (state.queue.clone(), true)
+            (state.queue.clone(), true, None)
         } else {
             state.listening = false;
             state.closed = true;
             state.close_emitted = true;
             state.listener = None;
-            (state.queue.clone(), false)
+            #[cfg(unix)]
+            {
+                state.unix_listener = None;
+            }
+            (state.queue.clone(), false, state.ipc_path.take())
         }
     };
     if already_closed {
         return;
+    }
+    if let Some(path) = ipc_path {
+        let _ = std::fs::remove_file(path);
     }
     let server = server.clone();
     deliver(&queue, move || {

@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use Purs_Node_Net_Types::{
-    address_record, option_bool, queue_value, socket_connect, socket_destroy, socket_finish,
-    socket_new_value, socket_options, socket_state, Socket,
+    address_record, option_bool, option_string, queue_value, socket_connect, socket_connect_ipc,
+    socket_destroy, socket_finish, socket_new_value, socket_options, socket_state, Socket,
 };
 
 fn error(message: String) -> crate::UnknownType {
@@ -71,7 +71,11 @@ pub fn Node_Net_Socket_newImpl() -> crate::UnknownType {
 pub fn Node_Net_Socket_createConnectionImpl() -> crate::UnknownType {
     crate::Value::Func1(purust_core::Func1::Shared(Rc::new(|options| {
         let socket = socket_from_options(&options);
-        socket_connect(socket.clone(), socket_options(&options));
+        if let Some(path) = option_string(&options, "path").filter(|p| !p.is_empty()) {
+            socket_connect_ipc(socket.clone(), path);
+        } else {
+            socket_connect(socket.clone(), socket_options(&options));
+        }
         crate::Value::Class(Rc::new(socket))
     })))
 }
@@ -87,17 +91,7 @@ pub fn Node_Net_Socket_connectTcpImpl() -> crate::UnknownType {
 pub fn Node_Net_Socket_connectIpcImpl() -> crate::UnknownType {
     crate::Value::Func2(purust_core::Func2::Shared(Rc::new(|socket, path| {
         let socket = unbox_socket(&socket);
-        let path = path.unwrap_string();
-        let target = socket.clone();
-        let queue = socket_state(&socket).lock().unwrap().queue.clone();
-        deliver(&queue, move || {
-            Purs_Node_EventEmitter::purust_emitter_emit(
-                &target,
-                "error",
-                vec![error(format!("IPC sockets are not supported: {path}"))],
-            );
-        });
-        socket_finish(&socket);
+        socket_connect_ipc(socket.clone(), path.unwrap_string());
         crate::Value::Class(Rc::new(socket))
     })))
 }
